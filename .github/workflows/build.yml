@@ -2,10 +2,24 @@ name: Build
 
 on:
   workflow_dispatch:
-  pull_request:
-  push:
-    branches:
-      - 'sixteen'
+    inputs:
+      target:
+        description: 'Target device codename'
+        required: false
+        default: 'a34x'
+        type: string
+      source_fw_url:
+        description: 'Source Firmware Direct URL (optional if SOURCE_FW_URL secret is set)'
+        required: false
+        type: string
+      target_fw_url:
+        description: 'Target Firmware Direct URL (optional if TARGET_FW_URL secret is set)'
+        required: false
+        type: string
+      extra_fw_urls:
+        description: 'Optional extra MODEL=URL pairs separated by |'
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,11 +28,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [a34x, a52sxq, a73xq, b0q, g0q, m52xq, o1s, p3s, r0q, r9s, t2s]
 
     steps:
       - name: Checkout repo
@@ -46,7 +55,7 @@ jobs:
         run: |
           sudo apt update
           DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            7zip attr ccache clang ffmpeg \
+            7zip attr ccache clang ffmpeg jq \
             libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
             libzstd-dev linux-modules-extra-$(uname -r) lld protobuf-compiler webp
           sudo modprobe erofs f2fs
@@ -64,20 +73,76 @@ jobs:
 
       - name: Build dependencies
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "${{ inputs.target || 'a34x' }}"
           ./scripts/build_dependencies.sh
 
       - name: Download stock firmwares
+        env:
+          SOURCE_FW_URL: ${{ inputs.source_fw_url || secrets.SOURCE_FW_URL }}
+          TARGET_FW_URL: ${{ inputs.target_fw_url || secrets.TARGET_FW_URL }}
+          EXTRA_FW_URLS: ${{ inputs.extra_fw_urls || secrets.EXTRA_FW_URLS }}
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "${{ inputs.target || 'a34x' }}"
           ./scripts/download_fw.sh
 
       - name: Extract stock firmwares
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "${{ inputs.target || 'a34x' }}"
           ./scripts/extract_fw.sh
 
       - name: Build ROM
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
-          ./scripts/make_rom.sh
+          source ./buildenv.sh "${{ inputs.target || 'a34x' }}"
+          ./scripts/make_rom.sh -z
+
+      - name: Upload to GoFile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$(find out -maxdepth 1 -type f -name "*.zip" ! -name "*-target_files.zip" | sort -r | head -n 1)"
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo "No flashable ROM zip found in out/."
+            exit 1
+          fi
+
+          SERVER="$(curl -fsSL https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty' || true)"
+          if [[ -n "$SERVER" ]]; then
+            UPLOAD_URL="https://${SERVER}.gofile.io/uploadFile"
+          else
+            UPLOAD_URL="https://upload.gofile.io/uploadfile"
+          fi
+
+          CURL_ARGS=(-fsSL -X POST "$UPLOAD_URL" -F "file=@${ZIP_FILE}")
+          if [[ -n "${GOFILE_TOKEN:-}" ]]; then
+            CURL_ARGS+=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
+          fi
+          if [[ -n "${GOFILE_FOLDER_ID:-}" ]]; then
+            CURL_ARGS+=(-F "folderId=${GOFILE_FOLDER_ID}")
+          fi
+
+          RESPONSE="$(curl "${CURL_ARGS[@]}")"
+          jq -e '.status == "ok"' <<< "$RESPONSE" > /dev/null
+
+          LINK="$(jq -r '.data.downloadPage // .data.pageLink // empty' <<< "$RESPONSE")"
+          if [[ -z "$LINK" ]]; then
+            echo "Upload succeeded, but no download link was returned: $RESPONSE"
+            exit 1
+          fi
+
+          MD5_VAL="$(md5sum "$ZIP_FILE" | cut -d' ' -f1)"
+          SHA256_VAL="$(sha256sum "$ZIP_FILE" | cut -d' ' -f1)"
+
+          echo "GoFile link: $LINK"
+          echo "MD5: $MD5_VAL"
+          echo "SHA256: $SHA256_VAL"
+
+          {
+            echo "## ROM Build Uploaded"
+            echo ""
+            echo "- **File:** \`$(basename "$ZIP_FILE")\`"
+            echo "- **GoFile:** $LINK"
+            echo "- **MD5:** \`${MD5_VAL}\`"
+            echo "- **SHA256:** \`${SHA256_VAL}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

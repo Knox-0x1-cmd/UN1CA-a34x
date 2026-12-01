@@ -349,10 +349,16 @@ PREPARE_SCRIPT "$@"
 for i in "${FIRMWARES[@]}"; do
     PARSE_FIRMWARE_STRING "$i" || exit 1
 
-    LATEST_FIRMWARE="$(GET_LATEST_FIRMWARE "$MODEL" "$CSC")"
+    LATEST_FIRMWARE="$(GET_LATEST_FIRMWARE "$MODEL" "$CSC" 2> /dev/null || true)"
     if [ ! "$LATEST_FIRMWARE" ]; then
-        LOGE "Latest available firmware could not be fetched"
-        exit 1
+        if [ -f "$ODIN_DIR/${MODEL}_${CSC}/.downloaded" ]; then
+            LATEST_FIRMWARE="$(cat "$ODIN_DIR/${MODEL}_${CSC}/.downloaded")"
+        elif [ -f "$FW_DIR/${MODEL}_${CSC}/.extracted" ]; then
+            LATEST_FIRMWARE="$(cat "$FW_DIR/${MODEL}_${CSC}/.extracted")"
+        else
+            LOGE "Latest available firmware could not be fetched and no local firmware metadata was found"
+            exit 1
+        fi
     fi
 
     LOG_STEP_IN "- Processing $MODEL firmware with $CSC CSC"
@@ -419,3 +425,4 @@ done
 rm -rf "$TMP_DIR"
 
 exit 0
+
